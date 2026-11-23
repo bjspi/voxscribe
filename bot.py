@@ -501,6 +501,11 @@ async def main() -> None:
         if control is not None and control.is_connected:
             try:
                 await asyncio.wait_for(control.stop(), timeout=SHUTDOWN_TIMEOUT_SECONDS)
+            except OSError as exc:
+                if _is_pyrogram_shutdown_error(exc):
+                    logger.warning("Ignoring Pyrogram shutdown error (control bot): %s", exc)
+                else:
+                    logger.warning("Control bot could not be stopped cleanly", exc_info=True)
             except Exception:
                 logger.warning("Control bot could not be stopped cleanly", exc_info=True)
         try:
