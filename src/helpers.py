@@ -121,7 +121,11 @@ def set_new_chat_transcription_default(key: str, enabled: bool) -> bool:
                 match = matches[0]
                 updated = original[: match.start()] + match.group(1) + value + match.group(3) + original[match.end() :]
             else:
-                updated = original + ("" if not original or original.endswith(("\n", "\r")) else newline) + f"{key}: {value}{newline}"
+                updated = (
+                    original
+                    + ("" if not original or original.endswith(("\n", "\r")) else newline)
+                    + f"{key}: {value}{newline}"
+                )
             if updated == original:
                 return True
             fd, tmp_name = tempfile.mkstemp(dir=str(BOT_CONFIG_FILE.parent), prefix=".config.", suffix=".tmp")
@@ -344,7 +348,9 @@ def ensure_chat_config(chat_id: str, chatname: str = "") -> ChatSettings:
     for key, val in CONFIG_DEFAULTS.items():
         if key not in config[chat_id]:
             # Brand-new chats honour the configurable transcription default.
-            config[chat_id][key] = new_chat_transcription_default(chat_id) if (key == "transcription" and is_new_chat) else val
+            config[chat_id][key] = (
+                new_chat_transcription_default(chat_id) if (key == "transcription" and is_new_chat) else val
+            )
             changed = True
 
     if chatname and "chatname" not in config[chat_id]:
@@ -386,7 +392,9 @@ def get_chat_config(chat_id: str, settings: ChatSettings | None = None) -> ChatC
     for key, val in CONFIG_DEFAULTS.items():
         if key not in chat_config:
             # Brand-new chats honour the configurable transcription default.
-            chat_config[key] = new_chat_transcription_default(chat_id) if (key == "transcription" and is_new_chat) else val
+            chat_config[key] = (
+                new_chat_transcription_default(chat_id) if (key == "transcription" and is_new_chat) else val
+            )
 
     logger.info(f"Returning chat config with {len(chat_config)} settings for chat {chat_id}")
     return chat_config

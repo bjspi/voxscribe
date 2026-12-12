@@ -141,10 +141,12 @@ class ControlRouterTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         before = self.settings_file.read_bytes()
-        group = SimpleNamespace(chat=SimpleNamespace(id=-999, title="New Group"), outgoing=False,
-                                from_user=SimpleNamespace(is_bot=False))
-        private = SimpleNamespace(chat=SimpleNamespace(id=999, first_name="New DM"), outgoing=False,
-                                  from_user=SimpleNamespace(is_bot=False))
+        group = SimpleNamespace(
+            chat=SimpleNamespace(id=-999, title="New Group"), outgoing=False, from_user=SimpleNamespace(is_bot=False)
+        )
+        private = SimpleNamespace(
+            chat=SimpleNamespace(id=999, first_name="New DM"), outgoing=False, from_user=SimpleNamespace(is_bot=False)
+        )
         with patch("src.handlers.transcribe_voice", new_callable=AsyncMock) as transcribe:
             await handle_voice(self.userbot, group)
             transcribe.assert_not_awaited()
@@ -155,8 +157,11 @@ class ControlRouterTests(unittest.IsolatedAsyncioTestCase):
         stored = json.loads(before)
         stored["-998"] = {"chatname": "Enabled Group", "transcription": 1}
         self.settings_file.write_text(json.dumps(stored))
-        enabled_group = SimpleNamespace(chat=SimpleNamespace(id=-998, title="Enabled Group"), outgoing=False,
-                                        from_user=SimpleNamespace(is_bot=False))
+        enabled_group = SimpleNamespace(
+            chat=SimpleNamespace(id=-998, title="Enabled Group"),
+            outgoing=False,
+            from_user=SimpleNamespace(is_bot=False),
+        )
         with patch("src.handlers.transcribe_voice", new_callable=AsyncMock) as transcribe:
             await handle_voice(self.userbot, enabled_group)
             transcribe.assert_awaited_once_with(self.userbot, enabled_group)
@@ -294,7 +299,10 @@ class ControlRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(load_control_bot_settings(), ("123:abc", 42))
 
     def test_session_file_is_keyed_by_bot_id(self) -> None:
-        with patch("src.control_bot.service.Client") as client_cls, patch("src.control_bot.service.register_control_handlers"):
+        with (
+            patch("src.control_bot.service.Client") as client_cls,
+            patch("src.control_bot.service.register_control_handlers"),
+        ):
             create_control_bot(None, 1, "hash", Path("sessions"))
         self.assertEqual(client_cls.call_args.args[0], str(Path("sessions") / "control_bot_123"))
         self.assertEqual(client_cls.call_args.kwargs["bot_token"], "123:abc")

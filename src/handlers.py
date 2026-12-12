@@ -371,6 +371,7 @@ async def set_prompt_out(client: Client, message: Message) -> None:
     """
     await _store_custom_prompt(client, message, ("out",), "outgoing")
 
+
 async def toggle_transcription_mode(client: Client, message: Message) -> None:
     """Toggle transcription for incoming or outgoing voice messages.
 

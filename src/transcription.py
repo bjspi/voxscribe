@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
-import tempfile
-import textwrap
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from html import escape
 from io import BytesIO
 from typing import Any, Literal, TypedDict, cast
@@ -326,6 +324,28 @@ def _build_markdown_document(
     )
 
 
+def _wrap_paragraph(text: str, limit: int) -> list[str]:
+    """Prefer spaces and line breaks, but also split unbroken words safely."""
+    pieces: list[str] = []
+    start = 0
+    while start < len(text):
+        end = start
+        units = 0
+        boundary = start
+        while end < len(text):
+            units += 2 if ord(text[end]) > 0xFFFF else 1
+            if units > limit:
+                break
+            end += 1
+            if text[end - 1].isspace():
+                boundary = end
+        if end < len(text) and boundary > start:
+            end = boundary
+        pieces.append(text[start:end])
+        start = end
+    return pieces
+
+
 def _split_for_telegram(text: str, limit: int = INLINE_CHUNK_CHARS) -> list[str]:
     """Split text into message-sized parts without losing its paragraphs.
 
@@ -334,29 +354,33 @@ def _split_for_telegram(text: str, limit: int = INLINE_CHUNK_CHARS) -> list[str]
 
     Args:
         text: The text to send.
-        limit: Maximum characters per part.
+        limit: Maximum UTF-16 code units per part.
 
     Returns:
         The parts in order; at least one (possibly empty) part.
     """
-    pieces: list[str] = []
-    for paragraph in text.split("\n\n"):
-        if len(paragraph) <= limit:
-            pieces.append(paragraph)
-        else:
-            pieces += textwrap.wrap(paragraph, width=limit, break_long_words=False, break_on_hyphens=False)
-
+    if limit < 2:
+        raise ValueError("A chunk must hold at least one non-BMP character")
     parts: list[str] = []
-    current = ""
-    for piece in pieces:
-        candidate = f"{current}\n\n{piece}" if current else piece
-        if current and len(candidate) > limit:
-            parts.append(current)
-            current = piece
-        else:
-            current = candidate
-    parts.append(current)
-    return parts
+    current: list[str] = []
+    used = 0
+    for paragraph in text.split("\n\n"):
+        size = len(paragraph.encode("utf-16-le")) // 2
+        if current and used + 2 + size > limit:
+            parts.append("\n\n".join(current))
+            current = []
+            used = 0
+        if size > limit:
+            *full_parts, tail = _wrap_paragraph(paragraph, limit)
+            parts.extend(full_parts)
+            current = [tail]
+            used = len(tail.encode("utf-16-le")) // 2
+            continue
+        used += size + (2 if current else 0)
+        current.append(paragraph)
+    if current:
+        parts.append("\n\n".join(current))
+    return [part for part in parts if part.strip()] or [""]
 
 
 def _collect_exception_messages(exc: Exception) -> list[str]:
@@ -578,6 +602,18 @@ def _transcribe_with_provider(
     return transcript, f"{provider} (Transcription)", model
 
 
+@lru_cache(maxsize=1)
+def _groq_client(api_key: str) -> Groq:
+    """Reuse the HTTP pool until the configured key changes."""
+    return Groq(api_key=api_key)
+
+
+@lru_cache(maxsize=2)
+def _openai_client(api_key: str, base_url: str | None = None) -> openai.OpenAI:
+    """Keep separate pools for the built-in and custom endpoints."""
+    return openai.OpenAI(api_key=api_key, base_url=base_url)
+
+
 def _rephrase_with_provider(
     provider: str,
     current_config: RuntimeConfig,
@@ -603,7 +639,7 @@ def _rephrase_with_provider(
     custom = current_config["custom_providers"].get(provider)
     reasoning_effort = ""
     if custom is not None:
-        client: Any = openai.OpenAI(api_key=custom["api_key"], base_url=custom["base_url"])
+        client: Any = _openai_client(custom["api_key"], custom["base_url"])
         model = custom["model"]
         reasoning_effort = custom["reasoning_effort"]
         provider_name = f"{provider} (Rephrasing)"
@@ -629,7 +665,7 @@ def _rephrase_with_provider(
     )
 
     content = response.choices[0].message.content
-    if not content:
+    if not content or not content.strip():
         raise RuntimeError(f"{provider} returned an empty rephrasing response")
 
     return content.strip(), provider_name, model
@@ -815,24 +851,31 @@ def get_current_config() -> RuntimeConfig:
     }
 
 
-def _build_clients(current_config: RuntimeConfig) -> tuple[Groq | None, openai.OpenAI | None]:
+def _build_clients(
+    current_config: RuntimeConfig, *, rephrase: bool = False
+) -> tuple[Groq | None, openai.OpenAI | None]:
     """Create the Groq and OpenAI clients the current configuration may need.
 
     Args:
         current_config: The resolved runtime configuration.
+        rephrase: Only build the client for the selected rephrasing provider.
 
     Returns:
         ``(groq_client, openai_client)``; a client is None when not needed or
         when its key is missing.
     """
-    providers = {current_config["transcription_provider"], current_config["rephrase_provider"]}
-    fallback = current_config["provider_fallback_enabled"]
-    groq_client = Groq(api_key=current_config["groq_api_key"]) if (
-        ("GROQ" in providers or fallback) and current_config["groq_api_key"]
-    ) else None
-    openai_client = openai.OpenAI(api_key=current_config["openai_api_key"]) if (
-        ("OPENAI" in providers or fallback) and current_config["openai_api_key"]
-    ) else None
+    provider = current_config["rephrase_provider"] if rephrase else current_config["transcription_provider"]
+    fallback = not rephrase and current_config["provider_fallback_enabled"]
+    groq_client = (
+        _groq_client(current_config["groq_api_key"])
+        if ((provider == "GROQ" or fallback) and current_config["groq_api_key"])
+        else None
+    )
+    openai_client = (
+        _openai_client(current_config["openai_api_key"])
+        if ((provider == "OPENAI" or fallback) and current_config["openai_api_key"])
+        else None
+    )
     return groq_client, openai_client
 
 
@@ -899,17 +942,15 @@ async def _transcribe_message(
     """
     chat_info = get_chat_info(message.chat)
     quality = current_config["quality"]
-    tmp_path: str | None = None
     second_task: asyncio.Task[Candidate | None] | None = None
     try:
-        # Download voice message to a temporary path. The file is closed before
-        # Pyrogram writes to it, which avoids Windows file-handle surprises.
-        with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
-            tmp_path = tmp.name
-
-        await message.download(file_name=tmp_path)
-        with open(tmp_path, "rb") as audio_file:
-            audio: AudioUpload = (os.path.basename(tmp_path), audio_file.read())
+        download = await message.download(in_memory=True)
+        if not isinstance(download, BytesIO):
+            raise OSError("Voice download failed")
+        with download:
+            audio: AudioUpload = ("voice.ogg", download.getvalue())
+        if not audio[1]:
+            raise OSError("Voice download was empty")
 
         if quality.second_pass == "always":
             primary = _normalize_provider(current_config["transcription_provider"])
@@ -963,9 +1004,15 @@ async def _transcribe_message(
             _background_tasks.add(second_task)
             second_task.add_done_callback(_background_tasks.discard)
         return VoiceTranscript(message=message, text=text, fallback_notice=fallback_notice)
-    except Exception as e:
-        if second_task is not None and not second_task.done():
+    except asyncio.CancelledError:
+        if second_task is not None:
             second_task.cancel()
+            await asyncio.gather(second_task, return_exceptions=True)
+        raise
+    except Exception as e:
+        if second_task is not None:
+            second_task.cancel()
+            await asyncio.gather(second_task, return_exceptions=True)
         error_code, error_hint = _classify_provider_error(e)
         provider = current_config.get("transcription_provider", "UNKNOWN")
         logger.error(
@@ -974,10 +1021,6 @@ async def _transcribe_message(
         )
         await message.reply_text(f"❌ Transcription failed: {error_hint} ({provider})")
         return None
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
-            logger.info(f"Temporary file removed for {chat_info}")
 
 
 async def _deliver_transcripts(transcripts: list[VoiceTranscript]) -> None:
@@ -1012,9 +1055,8 @@ async def _deliver_transcripts(transcripts: list[VoiceTranscript]) -> None:
                 chat_config, "out" if message.outgoing else "in", current_config["rephrase_prompt"]
             )
             logger.info(f"Rephrasing prompt for {chat_info}: {resolved_prompt.label}")
-            groq_client, openai_client = _build_clients(current_config)
-
             try:
+                groq_client, openai_client = await asyncio.to_thread(_build_clients, current_config, rephrase=True)
                 text, provider, model = await asyncio.to_thread(
                     _rephrase_with_provider,
                     current_config["rephrase_provider"],
@@ -1044,9 +1086,13 @@ async def _deliver_transcripts(transcripts: list[VoiceTranscript]) -> None:
                     logger.warning(
                         f"Rephrasing skipped in {chat_info}: {rephrase_error_code} ({rephrase_hint})", exc_info=True
                     )
-                    rephrase_notice = f"Rephrasing unavailable: {rephrase_hint} ({current_config['rephrase_provider']})."
+                    rephrase_notice = (
+                        f"Rephrasing unavailable: {rephrase_hint} ({current_config['rephrase_provider']})."
+                    )
                 else:
-                    raise rephrase_exc
+                    logger.exception("Rephrasing failed in %s", chat_info)
+                    await message.reply_text(f"❌ Rephrasing failed: {rephrase_hint}")
+                    return
 
         fallback_notice = next((t.fallback_notice for t in transcripts if t.fallback_notice), "")
         voice_reference = escape(_build_voice_reference(messages))
@@ -1066,14 +1112,18 @@ async def _deliver_transcripts(transcripts: list[VoiceTranscript]) -> None:
             logger.info(
                 "Markdown document sent in %s: voice_ids=%s, document_message_id=%s, "
                 "filename=%s, original_length=%s, rephrased_length=%s",
-                chat_info, [m.id for m in messages], sent_message.id, filename, len(original_text),
+                chat_info,
+                [m.id for m in messages],
+                sent_message.id,
+                filename,
+                len(original_text),
                 len(rephrased_text) if rephrased_text is not None else None,
             )
         else:
             header_notices = fallback_notice
             if rephrase_notice:
                 header_notices += f"\n⚠️ {escape(rephrase_notice)} Sending transcript only."
-            chunks = _split_for_telegram(text.strip(' "'))
+            chunks = _split_for_telegram(text.strip(' "') or original_text)
             for i, chunk in enumerate(chunks):
                 part_reference = f" Part {i + 1}/{len(chunks)}" if len(chunks) > 1 else ""
                 first_chunk_notice = header_notices if i == 0 else ""
@@ -1085,15 +1135,18 @@ async def _deliver_transcripts(transcripts: list[VoiceTranscript]) -> None:
                 # Quote only on the first part if the voice will be kept.
                 await message.reply_text(txt, quote=(i == 0) and not delete_voice_flag)
 
-        # Delete the original voice messages if configured to do so
-        for voice_message in messages:
-            if _delete_voice_wanted(chat_config, voice_message):
-                await voice_message.delete()
+    except Exception:
+        logger.exception("Sending the transcription failed in %s", chat_info)
+        await message.reply_text("❌ Could not send the complete transcription. Original voices kept.")
+        return
 
-    except Exception as e:
-        error_code, error_hint = _classify_provider_error(e)
-        logger.error(f"Sending the transcription failed in {chat_info}: code={error_code}, error={e}", exc_info=True)
-        await message.reply_text(f"❌ Transcription failed: {error_hint} ({current_config['rephrase_provider']})")
+    for voice_message in messages:
+        if not _delete_voice_wanted(chat_config, voice_message):
+            continue
+        try:
+            await voice_message.delete()
+        except Exception:
+            logger.warning("Could not delete delivered voice %s in %s", voice_message.id, chat_info, exc_info=True)
 
 
 # Holds rephrasing per sender while they keep sending voices (per-chat setting).
@@ -1175,10 +1228,12 @@ async def transcribe_voice(client: Client, message: Message) -> None:
                 key, current_config["debounce_quiet_seconds"], current_config["debounce_max_wait_seconds"]
             )
 
-    groq_client, openai_client = _build_clients(current_config)
-    transcript = await _transcribe_message(message, current_config, groq_client, openai_client)
-    if debounce:
-        _collector.voice_finished(key, transcript)
-        logger.info(f"Transcript held for debouncing in {chat_info} (sender {key[1]})")
-    elif transcript is not None:
+    transcript = None
+    try:
+        groq_client, openai_client = await asyncio.to_thread(_build_clients, current_config)
+        transcript = await _transcribe_message(message, current_config, groq_client, openai_client)
+    finally:
+        if debounce:
+            _collector.voice_finished(key, transcript)
+    if not debounce and transcript is not None:
         await _deliver_transcripts([transcript])

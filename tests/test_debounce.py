@@ -112,6 +112,17 @@ class RecordingStatusTests(unittest.TestCase):
 
 
 class SplitTests(unittest.TestCase):
+    def test_short_tail_is_packed_and_blank_parts_are_dropped(self) -> None:
+        self.assertEqual(_split_for_telegram("123456789\n\nx\n\n", limit=6), ["123456", "789\n\nx"])
+
+    def test_long_tokens_and_emoji_fit_without_losing_text(self) -> None:
+        text = "a " + "🎉" * 50 + "\n" + "x" * 100
+        parts = _split_for_telegram(text, limit=11)
+        self.assertEqual("".join(parts), text)
+        self.assertTrue(all(0 < len(part.encode("utf-16-le")) <= 22 for part in parts))
+        with self.assertRaises(ValueError):
+            _split_for_telegram(text, limit=1)
+
     def test_paragraphs_survive_and_long_text_is_packed(self) -> None:
         self.assertEqual(_split_for_telegram("A.\n\nB.\n- x\n- y"), ["A.\n\nB.\n- x\n- y"])
         text = "\n\n".join(["word " * 100] * 10)
@@ -168,9 +179,7 @@ class BatchDeliveryTests(unittest.IsolatedAsyncioTestCase):
             rephrase = stack.enter_context(
                 patch("src.transcription._rephrase_with_provider", return_value=("Absatz 1.\n\nAbsatz 2.", "G", "m"))
             )
-            await _deliver_transcripts(
-                [VoiceTranscript(second, "zwei", ""), VoiceTranscript(first, "eins", "")]
-            )
+            await _deliver_transcripts([VoiceTranscript(second, "zwei", ""), VoiceTranscript(first, "eins", "")])
 
         self.assertEqual(rephrase.call_args.args[-1], "eins\n\nzwei")
         first.reply_text.assert_not_awaited()

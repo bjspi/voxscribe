@@ -292,6 +292,12 @@ sends both requests in parallel, which saves the wait for doubtful results but
 costs a second request for every voice. A doubtful result that is most likely
 silence gets a short "No speech recognized" reply instead of invented text.
 
+Voice downloads stay in memory. An empty or failed download never reaches a
+transcription provider. Inline replies split long words and emoji sequences
+to fit Telegram's message budget. When automatic voice deletion is enabled,
+Voxscribe waits for every reply part to succeed. If a later part fails,
+earlier parts remain visible and the original voice messages are kept.
+
 ```yaml
 transcription_quality:
   second_pass: "doubtful"     # off | doubtful | always
