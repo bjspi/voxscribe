@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-18
+
+### Groq key rotation
+
+- `api.keys.groq` accepts a list of keys. Transcription, quality passes and
+  rephrasing start at the next key per request (round robin).
+- On HTTP 429 the request moves on to the next free key at once. The limited
+  key is locked for Groq's `Retry-After`, or for
+  `recovery.groq_rate_limit_cooldown_seconds` (60) without one.
+- When every key is locked, a request waits up to
+  `recovery.groq_rate_limit_max_wait_seconds` (20) for the next free key, then
+  fails fast so `provider_fallback` can take over.
+- With several keys, a key Groq rejects (401/403) is skipped for an hour.
+- The Groq SDK's own retries are off; the key pool and `recovery.retry_count`
+  handle them. A single configured key keeps working as before.
+
 ## 2026-12-12
 
 ### Transcription and delivery

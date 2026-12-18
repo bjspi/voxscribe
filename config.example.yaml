@@ -29,7 +29,15 @@ api:
     rephrase: "GROQ"
   keys:
     openai: ""
+    # One key, or a list of keys that rotate: every request starts at the next
+    # key, and a key that hits a rate limit (HTTP 429) is skipped until Groq's
+    # Retry-After has passed while the request moves on to the next free key.
+    # Groq limits apply per organization, so extra keys only add capacity when
+    # they come from different Groq accounts.
     groq: ""
+    # groq:
+    #   - "gsk_first..."
+    #   - "gsk_second..."
   # Your own OpenAI-compatible chat endpoints for rephrasing (e.g. a Gemini
   # gateway, OpenRouter or a local model). Pick one by its name in
   # provider.rephrase. base_url, api_key and model are required;
@@ -46,6 +54,11 @@ recovery:
   graceful_degradation: true
   provider_fallback: true
   retry_count: 3
+  # Groq keys: how long a rate-limited key is skipped when Groq sends no
+  # Retry-After, and how long a request may wait for a key when all of them are
+  # limited. A longer wait fails fast, so provider_fallback can take over.
+  groq_rate_limit_cooldown_seconds: 60
+  groq_rate_limit_max_wait_seconds: 20
   # Telegram connection watchdog. If these checks fail repeatedly, the bot exits
   # with an error so process managers like supervisor can restart it cleanly.
   telegram_healthcheck_interval_seconds: 60

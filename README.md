@@ -156,7 +156,7 @@ api:
     rephrase: "GROQ"          # GROQ, OPENAI or a custom_providers name
   keys:
     openai: ""                # required if using OPENAI
-    groq: ""                  # required if using GROQ
+    groq: ""                  # required if using GROQ; a list of keys rotates
 
 models:
   groq:
@@ -313,6 +313,29 @@ transcription_quality:
 | **Telegram API** | [my.telegram.org](https://my.telegram.org/) → *API development tools* | Free. Copy `api_id` + `api_hash`. |
 | **Groq** | [console.groq.com](https://console.groq.com/) | Free tier, no credit card. |
 | **OpenAI** | [platform.openai.com](https://platform.openai.com/) | Pay-as-you-go. |
+
+#### Several Groq keys
+
+`api.keys.groq` also takes a list. The keys then rotate for transcription and rephrasing:
+
+- every request starts at the next key (round robin), so the load spreads evenly;
+- a key that answers **429** is locked until Groq's `Retry-After` has passed
+  (`recovery.groq_rate_limit_cooldown_seconds` when Groq sends none), and the request
+  moves on to the next free key right away;
+- a key Groq rejects (401/403) is skipped for an hour;
+- when every key is locked, a request waits for the next free one for at most
+  `recovery.groq_rate_limit_max_wait_seconds`, otherwise `provider_fallback` takes over.
+
+Groq applies its limits per organization: extra keys only add capacity when they come from
+different Groq accounts.
+
+```yaml
+api:
+  keys:
+    groq:
+      - "gsk_first..."
+      - "gsk_second..."
+```
 
 ### 🎚️ Behaviour & privacy settings
 

@@ -13,11 +13,11 @@ from io import BytesIO
 from typing import Any, Literal, TypedDict, cast
 
 import openai
-from groq import Groq
 from pyrogram import Client
 from pyrogram.types import Message
 
 from src.debounce import DebounceCollector, SenderKey, recording_status_from_update
+from src.groq_keys import CooldownSettings, GroqKeyPool, GroqKeysLocked, groq_key_pool
 from src.helpers import (
     ChatConfig,
     YamlConfig,
@@ -88,7 +88,9 @@ class RuntimeConfig(TypedDict):
     # GROQ, OPENAI or the name of an entry in custom_providers.
     rephrase_provider: str
     openai_api_key: str
-    groq_api_key: str
+    # Distinct Groq keys in config order; several keys rotate (see src.groq_keys).
+    groq_api_keys: tuple[str, ...]
+    groq_cooldowns: CooldownSettings
     custom_providers: dict[str, CustomProvider]
     transcription_model_openai: str
     rephrase_model_openai: str
@@ -415,6 +417,10 @@ def _classify_provider_error(exc: Exception) -> tuple[ProviderErrorCode, str]:
     Returns:
         A stable internal error code and a short user-facing hint.
     """
+    if isinstance(exc, GroqKeysLocked):
+        if exc.rate_limited:
+            return "rate_limit", "Rate limit reached on all Groq keys"
+        return "auth", "All Groq keys were rejected"
     combined = " | ".join(_collect_exception_messages(exc))
 
     if any(
@@ -548,7 +554,7 @@ def _get_provider_candidates(primary_provider: ProviderName, current_config: Run
     if current_config.get("provider_fallback_enabled", True):
         if alternate_provider == "OPENAI" and current_config.get("openai_api_key"):
             providers.append(alternate_provider)
-        elif alternate_provider == "GROQ" and current_config.get("groq_api_key"):
+        elif alternate_provider == "GROQ" and current_config.get("groq_api_keys"):
             providers.append(alternate_provider)
 
     return providers
@@ -557,7 +563,7 @@ def _get_provider_candidates(primary_provider: ProviderName, current_config: Run
 def _transcribe_with_provider(
     provider: ProviderName,
     current_config: RuntimeConfig,
-    groq_client: Groq | None,
+    groq_keys: GroqKeyPool | None,
     openai_client: openai.OpenAI | None,
     audio: AudioUpload,
     prompt: str | None = None,
@@ -570,7 +576,7 @@ def _transcribe_with_provider(
     Args:
         provider: The provider to use (``GROQ`` or ``OPENAI``).
         current_config: The resolved runtime configuration.
-        groq_client: An initialized Groq client (required for the GROQ provider).
+        groq_keys: The Groq key pool (required for the GROQ provider).
         openai_client: An initialized OpenAI client (required for the OPENAI provider).
         audio: The voice file as ``(filename, content)``.
         prompt: Prompt override; None uses ``prompts.transcription``.
@@ -578,34 +584,29 @@ def _transcribe_with_provider(
     Returns:
         A tuple of ``(transcript, provider_label, model_name)``.
     """
-    if provider == "GROQ":
-        if groq_client is None:
-            raise RuntimeError("GROQ client is not configured; check the Groq API key")
-        client: Any = groq_client
-        model = current_config["transcription_model_groq"]
-    else:
-        if openai_client is None:
-            raise RuntimeError("OpenAI client is not configured; check the OpenAI API key")
-        client = openai_client
-        model = current_config["transcription_model_openai"]
-
+    model = current_config["transcription_model_groq" if provider == "GROQ" else "transcription_model_openai"]
     options: dict[str, Any] = {}
     # Only Whisper models offer verbose_json (the GPT transcribe models reject it).
     if current_config["quality"].second_pass != "off" and model.lower().startswith("whisper"):
         options["response_format"] = "verbose_json"
-    transcript = client.audio.transcriptions.create(
-        model=model,
-        file=audio,
-        prompt=current_config["transcription_prompt"] if prompt is None else prompt,
-        **options,
-    )
+
+    def create(client: Any) -> Any:
+        return client.audio.transcriptions.create(
+            model=model,
+            file=audio,
+            prompt=current_config["transcription_prompt"] if prompt is None else prompt,
+            **options,
+        )
+
+    if provider == "GROQ":
+        if groq_keys is None:
+            raise RuntimeError("GROQ client is not configured; check the Groq API key")
+        transcript = groq_keys.run(create, current_config["groq_cooldowns"])
+    else:
+        if openai_client is None:
+            raise RuntimeError("OpenAI client is not configured; check the OpenAI API key")
+        transcript = create(openai_client)
     return transcript, f"{provider} (Transcription)", model
-
-
-@lru_cache(maxsize=1)
-def _groq_client(api_key: str) -> Groq:
-    """Reuse the HTTP pool until the configured key changes."""
-    return Groq(api_key=api_key)
 
 
 @lru_cache(maxsize=2)
@@ -617,7 +618,7 @@ def _openai_client(api_key: str, base_url: str | None = None) -> openai.OpenAI:
 def _rephrase_with_provider(
     provider: str,
     current_config: RuntimeConfig,
-    groq_client: Groq | None,
+    groq_keys: GroqKeyPool | None,
     openai_client: openai.OpenAI | None,
     system_prompt: str,
     text: str,
@@ -627,7 +628,7 @@ def _rephrase_with_provider(
     Args:
         provider: The provider to use (``GROQ``, ``OPENAI`` or a custom provider name).
         current_config: The resolved runtime configuration.
-        groq_client: An initialized Groq client (required for the GROQ provider).
+        groq_keys: The Groq key pool (required for the GROQ provider).
         openai_client: An initialized OpenAI client (required for the OPENAI provider).
             Custom providers build their own client from ``api.custom_providers``.
         system_prompt: The system prompt steering the rephrasing.
@@ -639,41 +640,43 @@ def _rephrase_with_provider(
     custom = current_config["custom_providers"].get(provider)
     reasoning_effort = ""
     if custom is not None:
-        client: Any = _openai_client(custom["api_key"], custom["base_url"])
         model = custom["model"]
         reasoning_effort = custom["reasoning_effort"]
-        provider_name = f"{provider} (Rephrasing)"
     elif provider == "GROQ":
-        if groq_client is None:
-            raise RuntimeError("GROQ client is not configured; check the Groq API key")
-        client = groq_client
         model = current_config["rephrase_model_groq"]
-        provider_name = "GROQ (Rephrasing)"
+    else:
+        model = current_config["rephrase_model_openai"]
+
+    def create(client: Any) -> Any:
+        # Sent as extra body field so older SDK versions without the parameter still work.
+        return client.chat.completions.create(
+            model=model,
+            messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": text}],
+            stream=False,
+            extra_body={"reasoning_effort": reasoning_effort} if reasoning_effort else None,
+        )
+
+    if custom is not None:
+        response = create(_openai_client(custom["api_key"], custom["base_url"]))
+    elif provider == "GROQ":
+        if groq_keys is None:
+            raise RuntimeError("GROQ client is not configured; check the Groq API key")
+        response = groq_keys.run(create, current_config["groq_cooldowns"])
     else:
         if openai_client is None:
             raise RuntimeError("OpenAI client is not configured; check the OpenAI API key")
-        client = openai_client
-        model = current_config["rephrase_model_openai"]
-        provider_name = "OPENAI (Rephrasing)"
-
-    # Sent as extra body field so older SDK versions without the parameter still work.
-    response = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": text}],
-        stream=False,
-        extra_body={"reasoning_effort": reasoning_effort} if reasoning_effort else None,
-    )
+        response = create(openai_client)
 
     content = response.choices[0].message.content
     if not content or not content.strip():
         raise RuntimeError(f"{provider} returned an empty rephrasing response")
 
-    return content.strip(), provider_name, model
+    return content.strip(), f"{provider} (Rephrasing)", model
 
 
 async def _run_transcription_with_recovery(
     current_config: RuntimeConfig,
-    groq_client: Groq | None,
+    groq_keys: GroqKeyPool | None,
     openai_client: openai.OpenAI | None,
     audio: AudioUpload,
     chat_info: str,
@@ -682,7 +685,7 @@ async def _run_transcription_with_recovery(
 
     Args:
         current_config: The resolved runtime configuration.
-        groq_client: An initialized Groq client, or None if unavailable.
+        groq_keys: The Groq key pool, or None if no Groq key is configured.
         openai_client: An initialized OpenAI client, or None if unavailable.
         audio: The voice file as ``(filename, content)``.
         chat_info: Human-readable chat identifier for logging.
@@ -707,7 +710,7 @@ async def _run_transcription_with_recovery(
                     _transcribe_with_provider,
                     provider,
                     current_config,
-                    groq_client,
+                    groq_keys,
                     openai_client,
                     audio,
                 )
@@ -774,6 +777,29 @@ def _quality_settings(config: YamlConfig) -> QualitySettings:
     )
 
 
+def _groq_api_keys(config: YamlConfig) -> tuple[str, ...]:
+    """Read ``api.keys.groq``: one key or a list of keys, blanks and duplicates dropped."""
+    raw: object = get_config_value(config, ["api", "keys", "groq"], default="")
+    entries = raw if isinstance(raw, list) else [raw]
+    keys = (str(entry).strip() for entry in entries if entry is not None)
+    return tuple(dict.fromkeys(key for key in keys if key))
+
+
+def _groq_cooldowns(config: YamlConfig) -> CooldownSettings:
+    """Read the Groq key cooldowns from ``recovery``; invalid values fall back to the defaults."""
+    defaults = CooldownSettings()
+    return CooldownSettings(
+        rate_limit_seconds=_coerce_positive_int(
+            get_config_value(config, ["recovery", "groq_rate_limit_cooldown_seconds"]),
+            default=int(defaults.rate_limit_seconds),
+        ),
+        max_wait_seconds=_coerce_positive_int(
+            get_config_value(config, ["recovery", "groq_rate_limit_max_wait_seconds"]),
+            default=int(defaults.max_wait_seconds),
+        ),
+    )
+
+
 def get_current_config() -> RuntimeConfig:
     """Resolve current configuration values for one transcription workflow.
 
@@ -806,7 +832,8 @@ def get_current_config() -> RuntimeConfig:
         "transcription_provider": _normalize_provider(transcription_provider, default="GROQ"),
         "rephrase_provider": resolved_rephrase_provider,
         "openai_api_key": _config_string(config, ["api", "keys", "openai"]),
-        "groq_api_key": _config_string(config, ["api", "keys", "groq"]),
+        "groq_api_keys": _groq_api_keys(config),
+        "groq_cooldowns": _groq_cooldowns(config),
         "custom_providers": custom_providers,
         "transcription_model_openai": _config_string(
             config, ["models", "openai", "transcription"], default="whisper-1"
@@ -853,30 +880,26 @@ def get_current_config() -> RuntimeConfig:
 
 def _build_clients(
     current_config: RuntimeConfig, *, rephrase: bool = False
-) -> tuple[Groq | None, openai.OpenAI | None]:
-    """Create the Groq and OpenAI clients the current configuration may need.
+) -> tuple[GroqKeyPool | None, openai.OpenAI | None]:
+    """Provide the Groq key pool and OpenAI client the current configuration may need.
 
     Args:
         current_config: The resolved runtime configuration.
         rephrase: Only build the client for the selected rephrasing provider.
 
     Returns:
-        ``(groq_client, openai_client)``; a client is None when not needed or
+        ``(groq_keys, openai_client)``; either is None when not needed or
         when its key is missing.
     """
     provider = current_config["rephrase_provider"] if rephrase else current_config["transcription_provider"]
     fallback = not rephrase and current_config["provider_fallback_enabled"]
-    groq_client = (
-        _groq_client(current_config["groq_api_key"])
-        if ((provider == "GROQ" or fallback) and current_config["groq_api_key"])
-        else None
-    )
+    groq_keys = groq_key_pool(current_config["groq_api_keys"]) if (provider == "GROQ" or fallback) else None
     openai_client = (
         _openai_client(current_config["openai_api_key"])
         if ((provider == "OPENAI" or fallback) and current_config["openai_api_key"])
         else None
     )
-    return groq_client, openai_client
+    return groq_keys, openai_client
 
 
 def _sender_key(message: Message) -> SenderKey:
@@ -888,7 +911,7 @@ def _sender_key(message: Message) -> SenderKey:
 async def _second_pass(
     provider: ProviderName,
     current_config: RuntimeConfig,
-    groq_client: Groq | None,
+    groq_keys: GroqKeyPool | None,
     openai_client: openai.OpenAI | None,
     audio: AudioUpload,
     chat_info: str,
@@ -903,7 +926,7 @@ async def _second_pass(
             _transcribe_with_provider,
             provider,
             current_config,
-            groq_client,
+            groq_keys,
             openai_client,
             audio,
             current_config["quality"].second_pass_prompt,
@@ -925,7 +948,7 @@ def _delete_voice_wanted(chat_config: ChatConfig, message: Message) -> bool:
 async def _transcribe_message(
     message: Message,
     current_config: RuntimeConfig,
-    groq_client: Groq | None,
+    groq_keys: GroqKeyPool | None,
     openai_client: openai.OpenAI | None,
 ) -> VoiceTranscript | None:
     """Download and transcribe one voice; report failures in the chat.
@@ -933,7 +956,7 @@ async def _transcribe_message(
     Args:
         message: The voice message to transcribe.
         current_config: The resolved runtime configuration.
-        groq_client: An initialized Groq client, or None if unavailable.
+        groq_keys: The Groq key pool, or None if no Groq key is configured.
         openai_client: An initialized OpenAI client, or None if unavailable.
 
     Returns:
@@ -955,10 +978,10 @@ async def _transcribe_message(
         if quality.second_pass == "always":
             primary = _normalize_provider(current_config["transcription_provider"])
             second_task = asyncio.create_task(
-                _second_pass(primary, current_config, groq_client, openai_client, audio, chat_info)
+                _second_pass(primary, current_config, groq_keys, openai_client, audio, chat_info)
             )
         transcription_result = await _run_transcription_with_recovery(
-            current_config, groq_client, openai_client, audio, chat_info
+            current_config, groq_keys, openai_client, audio, chat_info
         )
 
         provider_used = transcription_result["provider_used"]
@@ -968,7 +991,7 @@ async def _transcribe_message(
             if is_doubtful(candidate, quality):
                 if second_task is None:
                     second_task = asyncio.create_task(
-                        _second_pass(provider_used, current_config, groq_client, openai_client, audio, chat_info)
+                        _second_pass(provider_used, current_config, groq_keys, openai_client, audio, chat_info)
                     )
                 second = await second_task
                 candidate, chosen = choose(candidate, second, quality)
@@ -1056,12 +1079,12 @@ async def _deliver_transcripts(transcripts: list[VoiceTranscript]) -> None:
             )
             logger.info(f"Rephrasing prompt for {chat_info}: {resolved_prompt.label}")
             try:
-                groq_client, openai_client = await asyncio.to_thread(_build_clients, current_config, rephrase=True)
+                groq_keys, openai_client = await asyncio.to_thread(_build_clients, current_config, rephrase=True)
                 text, provider, model = await asyncio.to_thread(
                     _rephrase_with_provider,
                     current_config["rephrase_provider"],
                     current_config,
-                    groq_client,
+                    groq_keys,
                     openai_client,
                     resolved_prompt.text,
                     original_text,
@@ -1230,8 +1253,8 @@ async def transcribe_voice(client: Client, message: Message) -> None:
 
     transcript = None
     try:
-        groq_client, openai_client = await asyncio.to_thread(_build_clients, current_config)
-        transcript = await _transcribe_message(message, current_config, groq_client, openai_client)
+        groq_keys, openai_client = await asyncio.to_thread(_build_clients, current_config)
+        transcript = await _transcribe_message(message, current_config, groq_keys, openai_client)
     finally:
         if debounce:
             _collector.voice_finished(key, transcript)
